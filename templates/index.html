@@ -1191,7 +1191,7 @@
                     </div>
 
                     <div class="overflow-x-auto custom-scroll border border-[#e5dcd3] rounded-2xl bg-white shadow-sm">
-                        <table class="w-full text-left text-xs font-mono">
+                        <table class="w-full min-w-[920px] text-left text-xs font-mono">
                             <thead class="bg-[#faf6f0] text-[#57534e] font-bold uppercase text-[11px] border-b border-[#e5dcd3]">
                                 <tr>
                                     <th class="p-3 text-[#b37054]">Mã Đơn</th>
@@ -1209,6 +1209,18 @@
                             </tbody>
                         </table>
                     </div>
+                    <details class="mt-4 rounded-2xl border border-[#e5dcd3] bg-white p-4" id="admin-rental-sheet">
+                        <summary class="cursor-pointer font-bold">Bảng tính đơn thuê</summary>
+                        <div class="mt-3 flex flex-wrap items-center gap-2">
+                            <label for="admin-rental-formula">Công thức</label>
+                            <input id="admin-rental-formula" class="rounded-lg border px-3 py-1 font-mono" placeholder="=SUM(H2:H10) hoặc =H2+J2" spellcheck="false" oninput="calculateAdminRentalFormula()">
+                            <output id="admin-rental-formula-result" aria-live="polite"></output>
+                        </div>
+                        <p class="my-2 text-xs text-gray-600">Công thức tính trên các đơn đang hiển thị theo bộ lọc. Dữ liệu lấy từ đơn thuê.</p>
+                        <div class="max-h-[65vh] overflow-auto rounded-lg border">
+                            <table id="admin-rental-sheet-grid" class="w-full text-left text-xs"></table>
+                        </div>
+                    </details>
                 </div>
             </div>
             </div>
@@ -1645,6 +1657,8 @@
                             <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
                                 <label class="text-[10px] text-[#57534e]">Tính tiền cọc<input id="telegram-deposit-thread-id" inputmode="numeric" class="mt-1 w-full bg-white border border-[#ded0bf] rounded-lg p-2 font-mono" placeholder="ID chủ đề"></label>
                                 <label class="text-[10px] text-[#57534e]">Thông báo giờ<input id="telegram-overdue-thread-id" inputmode="numeric" class="mt-1 w-full bg-white border border-[#ded0bf] rounded-lg p-2 font-mono" placeholder="ID chủ đề"></label>
+                                <label class="text-[10px] text-[#57534e]">Quá hạn<input id="telegram-late_return-thread-id" inputmode="numeric" class="mt-1 w-full bg-white border border-[#ded0bf] rounded-lg p-2 font-mono" placeholder="639"></label>
+                                <label class="text-[10px] text-[#57534e]">Đã trả<input id="telegram-returned-thread-id" inputmode="numeric" class="mt-1 w-full bg-white border border-[#ded0bf] rounded-lg p-2 font-mono" placeholder="638"></label>
                                 <label class="text-[10px] text-[#57534e]">Hủy / Dời lịch<input id="telegram-cancel-thread-id" inputmode="numeric" class="mt-1 w-full bg-white border border-[#ded0bf] rounded-lg p-2 font-mono" placeholder="ID chủ đề"></label>
                                 <label class="text-[10px] text-[#57534e]">Đơn đang chờ duyệt<input id="telegram-pending-thread-id" inputmode="numeric" class="mt-1 w-full bg-white border border-[#ded0bf] rounded-lg p-2 font-mono" placeholder="ID chủ đề"></label>
                                 <label class="text-[10px] text-[#57534e]">Tổng doanh thu ngày<input id="telegram-revenue-thread-id" inputmode="numeric" class="mt-1 w-full bg-white border border-[#ded0bf] rounded-lg p-2 font-mono" placeholder="ID chủ đề"></label>
@@ -10258,6 +10272,96 @@
             renderAdminRentals();
         }
 
+        const adminRentalColumns = [
+            ['Mã đơn', 'rental_code'], ['Khách', 'customer_name'], ['Điện thoại', 'customer_phone'],
+            ['Chi nhánh', 'branch_code'], ['Đồ thuê', 'sheet_items'], ['Giờ nhận', 'start_time'],
+            ['Hạn trả', 'end_time'], ['Tiền thuê', 'total_price', true], ['Cọc yêu cầu', 'deposit_required_amount', true],
+            ['Cọc đã nhận', 'deposit_paid', true], ['Phạt trễ', 'late_fee', true], ['Phí gia hạn', 'extension_fee', true],
+            ['Loại cọc', 'deposit_type'], ['Tài sản cọc', 'deposit_asset_desc'], ['Trạng thái', 'status'],
+            ['Thanh toán', 'payment_method'], ['Ghi chú khách', 'customer_notes'], ['Ghi chú cửa hàng', 'admin_notes'],
+            ['Ngày tạo', 'created_at']
+        ];
+        let adminRentalSheetRows = [];
+
+        function renderAdminRentalSheet(rentals) {
+            const grid = document.getElementById('admin-rental-sheet-grid');
+            if (!grid) return;
+            adminRentalSheetRows = rentals.map(rental => ({
+                ...rental,
+                sheet_items: rental.items?.map(item => item.name).join(', ') || rental.item_name
+            }));
+            const header = document.createElement('thead');
+            header.className = 'sticky top-0 bg-[#faf6f0]';
+            const headRow = header.insertRow();
+            for (const [index, label] of ['#', ...adminRentalColumns.map(column => column[0])].entries()) {
+                const cell = document.createElement('th');
+                cell.scope = 'col';
+                cell.className = 'whitespace-nowrap border px-3 py-2';
+                cell.textContent = index ? String.fromCharCode(64 + index) + ' · ' + label : label;
+                headRow.append(cell);
+            }
+            const body = document.createElement('tbody');
+            for (const [index, rental] of adminRentalSheetRows.entries()) {
+                const row = body.insertRow();
+                const values = [index + 2, ...adminRentalColumns.map(([, key, numeric]) =>
+                    numeric ? Number(rental[key] || 0).toLocaleString('vi-VN') : (rental[key] ?? '—')
+                )];
+                for (const value of values) {
+                    const cell = row.insertCell();
+                    cell.className = 'whitespace-nowrap border px-3 py-2';
+                    cell.textContent = value;
+                }
+            }
+            grid.replaceChildren(header, body);
+            calculateAdminRentalFormula();
+        }
+
+        function evaluateAdminRentalFormula(formula, rows) {
+            const expression = formula.trim().toUpperCase();
+            if (!expression.startsWith('=')) throw new Error('Công thức phải bắt đầu bằng =');
+            function reference(text) {
+                const match = /^([A-S])([0-9]+)$/.exec(text);
+                if (!match) throw new Error('Ô không hợp lệ: ' + text);
+                const column = match[1].charCodeAt(0) - 65;
+                const row = Number(match[2]) - 2;
+                if (row < 0 || row >= rows.length) throw new Error('Không có ô ' + text);
+                return { column, row };
+            }
+            function value(row, column) {
+                const [, key, numeric] = adminRentalColumns[column];
+                return numeric ? Number(rows[row][key] || 0) : 0;
+            }
+            return expression.slice(1).replace(/\s+/g, '').split('+').reduce((total, term) => {
+                if (/^-?\d+(?:\.\d+)?$/.test(term)) return total + Number(term);
+                const range = /^SUM\(([A-S][0-9]+):([A-S][0-9]+)\)$/.exec(term);
+                if (!range) {
+                    const cell = reference(term);
+                    return total + value(cell.row, cell.column);
+                }
+                const first = reference(range[1]);
+                const last = reference(range[2]);
+                for (let row = Math.min(first.row, last.row); row <= Math.max(first.row, last.row); row++) {
+                    for (let column = Math.min(first.column, last.column); column <= Math.max(first.column, last.column); column++) {
+                        total += value(row, column);
+                    }
+                }
+                return total;
+            }, 0);
+        }
+
+        function calculateAdminRentalFormula() {
+            const input = document.getElementById('admin-rental-formula');
+            const output = document.getElementById('admin-rental-formula-result');
+            if (!input || !output) return;
+            try {
+                output.textContent = input.value.trim()
+                    ? evaluateAdminRentalFormula(input.value, adminRentalSheetRows).toLocaleString('vi-VN')
+                    : '';
+            } catch (error) {
+                output.textContent = error.message;
+            }
+        }
+
         function renderAdminRentals(rentals) {
             const tbody = document.getElementById('adm-rentals-tbody');
             if (!tbody) return;
@@ -10272,7 +10376,8 @@
             const visibleRentals = adminRentalBranchFilter === 'ALL'
                 ? allRows
                 : allRows.filter(r => (r.branch_code || 'CN1') === adminRentalBranchFilter);
-            if (!visibleRentals || visibleRentals.length === 0) {
+            renderAdminRentalSheet(visibleRentals);
+            if (visibleRentals.length === 0) {
                 tbody.innerHTML = `<tr><td colspan="8" class="p-8 text-center text-gray-400 font-mono text-xs">Không có đơn thuê nào.</td></tr>`;
                 return;
             }
@@ -10336,8 +10441,8 @@
                             <button onclick="openK80BillModal('${r.rental_code}', '${safeItemName}', ${safeTotalPrice}, ${safeDepositPaid}, '${safeCustomerName}', '${safeCustomerPhone}', '${r.start_time || ''}', '${r.end_time || ''}', '${safeDepositType}', '', '${safeStatus}', '${safeItemsJson}')" class="bg-white hover:bg-[#faf7f2] text-[#b37054] border border-[#ded0bf] px-2 py-1 rounded-lg text-xs font-bold transition shadow-sm" title="Xem Bill K80 có mã QR">
                                 <i class="fa-solid fa-qrcode text-[#b37054]"></i> Bill QR
                             </button>
-                            <button onclick="window.open('/api/admin/rentals/${r.id}/label', '_blank')" class="bg-white hover:bg-[#faf7f2] text-[#44403c] border border-[#ded0bf] px-2 py-1 rounded-lg text-xs font-bold transition shadow-sm" title="In tem mã vạch K80 dán lên máy/áo">
-                                <i class="fa-solid fa-barcode"></i> Tem
+                            <button onclick="window.open('/api/admin/rentals/${r.id}/label', '_blank')" class="bg-white hover:bg-[#faf7f2] text-[#44403c] border border-[#ded0bf] px-2 py-1 rounded-lg text-xs font-bold transition shadow-sm" aria-label="Tem" title="In tem mã vạch K80 dán lên máy/áo">
+                                <i class="fa-solid fa-barcode" aria-hidden="true"></i>
                             </button>
                             <button onclick="openRefundQrModal(${r.id})" class="bg-[#f0fdfa] hover:bg-[#ccfbf1] text-[#0f766e] border border-[#99f6e4] px-2 py-1 rounded-lg text-xs font-bold transition" title="Mã VietQR hoàn trả tiền cọc cho khách">
                                 <i class="fa-solid fa-hand-holding-dollar text-[#0f766e]"></i> Hoàn Cọc
@@ -10345,11 +10450,11 @@
                             <button onclick="openDepositRecalcBoxDirect(${r.id}, '${r.rental_code}')" class="bg-[#fffbeb] hover:bg-[#fef3c7] text-[#b45309] border border-[#fde68a] px-2 py-1 rounded-lg text-xs font-bold transition shadow-sm flex items-center gap-1" title="Xem chi tiết thông tin cọc & tính lại cọc thực tế">
                                 <i class="fa-solid fa-calculator"></i> Cọc & Tính Lại
                             </button>
-                            <button onclick="openInspectionModal(${r.id})" class="bg-[#f5f3ff] hover:bg-[#ede9fe] text-[#6d28d9] border border-[#ddd6fe] px-2 py-1 rounded-lg text-xs font-bold transition" title="Lập biên bản kiểm tra cảm biến/lens">
-                                <i class="fa-solid fa-clipboard-check"></i> Kiểm Tra
+                            <button onclick="openInspectionModal(${r.id})" class="bg-[#f5f3ff] hover:bg-[#ede9fe] text-[#6d28d9] border border-[#ddd6fe] px-2 py-1 rounded-lg text-xs font-bold transition" aria-label="Kiểm tra" title="Lập biên bản kiểm tra cảm biến/lens">
+                                <i class="fa-solid fa-clipboard-check" aria-hidden="true"></i>
                             </button>
-                            <button onclick="openAdminEditModal(${r.id}, '${r.rental_code}', '${safeStatus}', '${r.end_time || ''}', ${safeTotalPrice}, 0, ${safeLateFee}, '${safeAdminNotes}')" class="bg-[#eff6ff] hover:bg-[#dbeafe] text-[#1e40af] border border-[#bfdbfe] px-2.5 py-1 rounded-lg text-xs font-bold transition">
-                                <i class="fa-solid fa-pen"></i> Sửa
+                            <button aria-label="Sửa" title="Sửa đơn thuê" onclick="openAdminEditModal(${r.id}, '${r.rental_code}', '${safeStatus}', '${r.end_time || ''}', ${safeTotalPrice}, 0, ${safeLateFee}, '${safeAdminNotes}')" class="bg-[#eff6ff] hover:bg-[#dbeafe] text-[#1e40af] border border-[#bfdbfe] px-2.5 py-1 rounded-lg text-xs font-bold transition">
+                                <i class="fa-solid fa-pen" aria-hidden="true"></i>
                             </button>
                             <button onclick="adminDeleteRental(${r.id}, '${r.rental_code}')" class="bg-[#fff1f2] hover:bg-[#ffe4e6] text-[#be123c] border border-[#fecdd3] px-2.5 py-1 rounded-lg text-xs font-bold transition" title="Xóa vĩnh viễn đơn thuê & bill này">
                                 <i class="fa-solid fa-trash-can"></i> Xóa
@@ -12151,7 +12256,7 @@
                     if (document.getElementById('telegram-revenue-chat-id')) document.getElementById('telegram-revenue-chat-id').value = cfg.revenue_chat_id || '-1003930707954';
                     if (document.getElementById('telegram-deposit-chat-id')) document.getElementById('telegram-deposit-chat-id').value = cfg.deposit_chat_id || '-1004476055497';
                     if (document.getElementById('telegram-cancel-chat-id')) document.getElementById('telegram-cancel-chat-id').value = cfg.cancel_chat_id || '-1004467743740';
-                    ['deposit', 'overdue', 'revenue', 'cancel', 'pending'].forEach(topic => {
+                    ['deposit', 'overdue', 'late_return', 'returned', 'revenue', 'cancel', 'pending'].forEach(topic => {
                         const field = document.getElementById(`telegram-${topic}-thread-id`);
                         if (field) field.value = cfg[`${topic}_thread_id`] || '';
                     });
@@ -12174,6 +12279,8 @@
                 cancel_chat_id: document.getElementById('telegram-cancel-chat-id') ? document.getElementById('telegram-cancel-chat-id').value.trim() : '-1004467743740',
                 deposit_thread_id: document.getElementById('telegram-deposit-thread-id')?.value.trim() || '',
                 overdue_thread_id: document.getElementById('telegram-overdue-thread-id')?.value.trim() || '',
+                late_return_thread_id: document.getElementById('telegram-late_return-thread-id')?.value.trim() || '',
+                returned_thread_id: document.getElementById('telegram-returned-thread-id')?.value.trim() || '',
                 revenue_thread_id: document.getElementById('telegram-revenue-thread-id')?.value.trim() || '',
                 cancel_thread_id: document.getElementById('telegram-cancel-thread-id')?.value.trim() || '',
                 pending_thread_id: document.getElementById('telegram-pending-thread-id')?.value.trim() || '',

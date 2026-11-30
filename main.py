@@ -12,6 +12,7 @@ Tài khoản thụ hưởng thanh toán VietQR:
 import os
 import sys
 import re
+from html import escape
 import json
 import time
 import hmac
@@ -165,7 +166,12 @@ STORE_BRANCHES = {
 }
 
 # CẤU HÌNH TÊN MIỀN CÔNG KHAI / MÁY CHỦ NỘI BỘ
-PUBLIC_DOMAIN = os.environ.get("PUBLIC_DOMAIN", "http://localhost:9000").rstrip("/")
+PUBLIC_DOMAIN = (os.environ.get("PUBLIC_DOMAIN") or os.environ.get("RENDER_EXTERNAL_URL") or "http://localhost:9000").rstrip("/")
+TELEGRAM_PUBLIC_DOMAIN = (
+    "https://tidubastore.onrender.com"
+    if PUBLIC_DOMAIN.startswith(("http://localhost:", "http://127.0.0.1:"))
+    else PUBLIC_DOMAIN
+)
 
 app = FastAPI(
     title="Tiduba Store - Camera & Costume Rental Platform",
@@ -509,6 +515,8 @@ def init_db():
     for column, default_thread_id in (
         ("deposit_thread_id", "205"),
         ("overdue_thread_id", "1"),
+        ("late_return_thread_id", "639"),
+        ("returned_thread_id", "638"),
         ("revenue_thread_id", "199"),
         ("cancel_thread_id", "203"),
         ("pending_thread_id", "201"),
@@ -2315,7 +2323,7 @@ def payment_webhook_ipn(payload: PaymentWebhookPayload, request: Request):
     rental_code = match.group(1).upper()
     rental = cur.execute("""
     SELECT r.*, COALESCE(i.name, c.name) as item_name, COALESCE(i.serial_or_size, 'Combo Trọn Gói') as serial_or_size,
-           u.full_name as customer_name, u.phone as customer_phone, u.cccd_number as customer_cccd
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone, u.cccd_number as customer_cccd
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
     LEFT JOIN combos c ON r.combo_id = c.id
@@ -2535,7 +2543,7 @@ def complete_qc_and_refund(rental_id: int, admin: Dict[str, Any] = Depends(requi
     now_str = vn_now().strftime("%Y-%m-%d %H:%M:%S")
 
     rental = cur.execute("""
-    SELECT r.*, u.full_name as customer_name, u.phone as customer_phone
+    SELECT r.*, COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
     FROM rentals r
     JOIN users u ON r.user_id = u.id
     WHERE r.id = ?
@@ -2574,6 +2582,13 @@ def complete_qc_and_refund(rental_id: int, admin: Dict[str, Any] = Depends(requi
 
     conn.commit()
     conn.close()
+
+    _send_telegram_notification(
+        f"✅ <b>ĐÃ TRẢ ĐỒ</b> · {rental['rental_code']}\n"
+        f"Khách: {escape(str(rental['customer_name']))} · {escape(str(rental['customer_phone'] or '—'))}\n"
+        f"Giờ trả: {now_str}\nHoàn cọc: {refund_amount:,}đ",
+        rental_id=rental_id, event_type="RETURN",
+    )
 
     print(f"[QC COMPLETED] 💰 ĐÃ HOÀN CỌC THÀNH CÔNG CHO KHÁCH {rental['customer_name']}: {refund_amount:,}đ (Trừ phạt: {total_deduction:,}đ). BẮN TIN ZNS MỐC 3!")
 
@@ -3062,7 +3077,7 @@ def create_rental_booking(req: RentalBookingRequest, user: Optional[Dict[str, An
         f"💳 <b>Tổng thanh toán:</b> <b>{total_payment:,}đ</b> (VietQR MBBank)\n"
         f"📝 <b>Ghi chú:</b> {req.customer_notes or 'Không có'}\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🔗 Quét trả đồ: {PUBLIC_DOMAIN}/return-qr?code={rental_code}"
+        f"🔗 Quét trả đồ: {TELEGRAM_PUBLIC_DOMAIN}/return-qr?code={rental_code}"
     )
     # Không gửi Telegram ở trạng thái HOLD (Chỉ gửi khi khách bấm nút 'TÔI ĐÃ CHUYỂN TIỀN' kèm ảnh biên lai)
     return {
@@ -3671,9 +3686,11 @@ def create_multi_item_booking(req: MultiItemBookingRequest, user: Optional[Dict[
         f"<b>📸 TIDUBASTORE.COM - ĐƠN {source_label} ({rental_code})</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
         f"🏢 <b>Chi nhánh:</b> <b>{branch_info['name']}</b> ({branch_info['short_address']})\n"
-        f"👤 <b>Khách hàng:</b> {target_user_name} (<code>{target_user_phone}</code>)\n"
+        f"👤 <b>Khách hàng:</b> {escape(target_user_name)} (<code>{escape(target_user_phone)}</code>)\n"
         f"📦 <b>Số lượng:</b> {len(processed_items)} sản phẩm / trang phục:\n"
         f"{items_bullet}\n"
+        f"📅 <b>Giờ nhận:</b> {req.start_time}\n"
+        f"🛡️ <b>Cọc:</b> {dep_type} · {escape(asset_desc or '—')} · {deposit_required_amount:,}đ\n"
         f"⏳ <b>Hạn trả tổng:</b> <b>{effective_overall_end}</b>\n"
         f"💵 <b>Tiền thuê:</b> <b>{total_rental_price:,}đ</b>\n"
         f"⚠️ <b>LƯU Ý:</b> Để lại giấy tờ hoặc cọc thêm tiền, Tiền cọc sẽ hoàn khi trả đồ.\n"
@@ -3681,7 +3698,7 @@ def create_multi_item_booking(req: MultiItemBookingRequest, user: Optional[Dict[
         f"💳 <b>Tổng thanh toán:</b> <b>{total_payable:,}đ</b>\n"
         f"⚡ <b>Trạng thái:</b> <b>{initial_status}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🔗 Quét trả đồ: {PUBLIC_DOMAIN}/return-qr?code={rental_code}"
+        f"🔗 Quét trả đồ: {TELEGRAM_PUBLIC_DOMAIN}/return-qr?code={rental_code}"
     )
     # Chỉ gửi thông báo ngay nếu là Admin bán tại quầy POS trực tiếp
     if is_admin_mode:
@@ -3822,7 +3839,7 @@ def get_rental_contract(rental_id: int, user: Optional[Dict[str, Any]] = Depends
            COALESCE(i.brand, 'Tiduba Store') as item_brand,
            COALESCE(i.serial_or_size, 'Combo Trọn Gói') as item_serial,
            COALESCE(i.condition_status, 'Mới 99%, hoạt động hoàn hảo') as item_condition,
-           u.full_name as customer_name, u.phone as customer_phone, u.email as customer_email,
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone, u.email as customer_email,
            u.cccd_number
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
@@ -4024,7 +4041,7 @@ def get_all_rentals_admin(status: Optional[str] = None, admin: Dict[str, Any] = 
            COALESCE(i.name, c.name, r.rental_type, 'Đơn Thuê Nhiều Món') as item_name, 
            COALESCE(i.category, 'CAMERA_GEAR') as item_category, 
            COALESCE(i.serial_or_size, 'Thiết bị') as serial_or_size,
-           u.full_name as customer_name, u.phone as customer_phone, u.email as customer_email,
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone, u.email as customer_email,
            u.cccd_number
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
@@ -4046,6 +4063,7 @@ def get_all_rentals_admin(status: Optional[str] = None, admin: Dict[str, Any] = 
 
     now = vn_now()
     for r in rentals:
+        r["items"] = rental_item_details(r)
         r["item_name"] = r.get("item_name") or r.get("rental_type") or "Đơn Thuê Nhiều Món"
         r["serial_or_size"] = r.get("serial_or_size") or "Thiết bị"
         r["customer_name"] = r.get("customer_name") or "Khách Hàng"
@@ -4631,7 +4649,7 @@ def get_rental_deposit_detail(rental_id: int, admin: Dict[str, Any] = Depends(re
     conn = get_db()
     r = conn.execute("""
     SELECT r.*, COALESCE(i.name, c.name, 'Đơn thuê') as item_name,
-           u.full_name as customer_name, u.phone as customer_phone
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
     LEFT JOIN combos c ON r.combo_id = c.id
@@ -4677,7 +4695,7 @@ def admin_update_rental_deposit(rental_id: int, req: AdminUpdateDepositRequest, 
     cur = conn.cursor()
     r = cur.execute("""
         SELECT r.*, COALESCE(i.name, c.name, 'Đơn thuê') as item_name,
-               u.full_name as customer_name, u.phone as customer_phone
+               COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
         FROM rentals r
         LEFT JOIN items i ON r.item_id = i.id
         LEFT JOIN combos c ON r.combo_id = c.id
@@ -6127,7 +6145,7 @@ def get_rental_refund_qr(rental_id: int, admin: Dict[str, Any] = Depends(require
     """Admin lấy thông tin và mã VietQR hoàn tiền cọc lại cho khách sau khi trừ thiệt hại."""
     conn = get_db()
     rental = conn.execute("""
-    SELECT r.*, u.full_name as customer_name, u.phone as customer_phone
+    SELECT r.*, COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
     FROM rentals r
     JOIN users u ON r.user_id = u.id
     WHERE r.id = ?
@@ -6287,7 +6305,7 @@ def admin_confirm_payment(rental_id: int, admin: Dict[str, Any] = Depends(requir
 
     rental = cur.execute("""
     SELECT r.*, COALESCE(i.name, c.name) as item_name, COALESCE(i.serial_or_size, 'Combo') as serial_or_size,
-           u.full_name as customer_name, u.phone as customer_phone, u.cccd_number as customer_cccd
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone, u.cccd_number as customer_cccd
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
     LEFT JOIN combos c ON r.combo_id = c.id
@@ -6352,7 +6370,7 @@ def admin_confirm_payment(rental_id: int, admin: Dict[str, Any] = Depends(requir
         f"🛡️ <b>Hình thức cọc:</b> {rental.get('deposit_type', 'CCCD')} ({rental.get('deposit_asset_desc') or 'Giữ CCCD'})\n"
         f"✅ <b>Trạng thái:</b> ĐÃ KÍCH HOẠT ĐƠN & TỰ ĐỘNG IN BILL K80!\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"🔗 Quét trả đồ: {PUBLIC_DOMAIN}/return-qr?code={rental['rental_code']}"
+        f"🔗 Quét trả đồ: {TELEGRAM_PUBLIC_DOMAIN}/return-qr?code={rental['rental_code']}"
     )
     _send_telegram_notification(tele_msg, rental_id=rental_id, event_type="PAYMENT")
 
@@ -6388,7 +6406,7 @@ def submit_customer_payment_proof(req: CustomerPaymentProofRequest, user: Option
 
     rental = cur.execute("""
     SELECT r.*, COALESCE(i.name, c.name, 'Đơn Thuê Nhiều Món') as item_name,
-           u.full_name as customer_name, u.phone as customer_phone
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
     LEFT JOIN combos c ON r.combo_id = c.id
@@ -6582,7 +6600,7 @@ def _send_telegram_notification(
         active_chat_id = str(override_chat_id or (cfg["chat_id"] if cfg else "") or "").strip()
         message_thread_id = None
         topic_routes = {
-            "DEPOSIT": "deposit_thread_id", "OVERDUE": "overdue_thread_id",
+            "DEPOSIT": "deposit_thread_id", "OVERDUE": "late_return_thread_id", "RETURN": "returned_thread_id",
             "WARNING_DUE_SOON": "overdue_thread_id", "PICKUP_REMINDER": "overdue_thread_id",
             "DAILY_REVENUE": "revenue_thread_id", "CANCEL_PENDING": "cancel_thread_id",
             "NOTIFY": "cancel_thread_id",
@@ -6872,6 +6890,8 @@ class TelegramConfigRequest(BaseModel):
     deposit_chat_id: Optional[str] = None
     deposit_thread_id: Optional[str] = None
     overdue_thread_id: Optional[str] = None
+    late_return_thread_id: Optional[str] = None
+    returned_thread_id: Optional[str] = None
     revenue_thread_id: Optional[str] = None
     cancel_thread_id: Optional[str] = None
     pending_thread_id: Optional[str] = None
@@ -6917,7 +6937,7 @@ def check_overdue_alerts_now(admin: Dict[str, Any] = Depends(require_admin)):
     cur = conn.cursor()
     rentals = cur.execute("""
     SELECT r.*, COALESCE(i.name, c.name, 'Đơn Thuê Nhiều Món') as item_name,
-           u.full_name as customer_name, u.phone as customer_phone
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
     LEFT JOIN combos c ON r.combo_id = c.id
@@ -6931,6 +6951,10 @@ def check_overdue_alerts_now(admin: Dict[str, Any] = Depends(require_admin)):
     remind_count = 0
 
     for r in rentals:
+        r = dict(r)
+        items = rental_item_details(r)
+        if items:
+            r["item_name"] = ", ".join(item["name"] for item in items)
         try:
             end_dt = datetime.datetime.strptime(r["end_time"], "%Y-%m-%d %H:%M")
         except Exception:
@@ -7207,7 +7231,7 @@ def calculate_deposit_summary() -> Dict[str, Any]:
         SELECT r.id, r.rental_code, r.user_id, r.deposit_paid, r.deposit_type, r.deposit_asset_desc,
                r.status, r.branch_code, r.start_time, r.end_time,
                COALESCE(i.name, c.name, 'Đơn nhiều món') as item_name,
-               u.full_name as customer_name, u.phone as customer_phone
+               COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
         FROM rentals r
         LEFT JOIN items i ON r.item_id = i.id
         LEFT JOIN combos c ON r.combo_id = c.id
@@ -7502,7 +7526,7 @@ def process_return_by_qr(req: ReturnQrRequest, admin: Dict[str, Any] = Depends(r
 
     rental = cur.execute("""
     SELECT r.*, COALESCE(i.name, c.name) as item_name, COALESCE(i.serial_or_size, 'Combo Trọn Gói') as serial_or_size,
-           u.full_name as customer_name, u.phone as customer_phone, u.cccd_number
+           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone, u.cccd_number
     FROM rentals r
     LEFT JOIN items i ON r.item_id = i.id
     LEFT JOIN combos c ON r.combo_id = c.id
@@ -7515,6 +7539,10 @@ def process_return_by_qr(req: ReturnQrRequest, admin: Dict[str, Any] = Depends(r
         raise HTTPException(status_code=404, detail=f"Không tìm thấy đơn thuê có mã '{code}'!")
 
     rental_dict = dict(rental)
+
+    items = rental_item_details(rental_dict)
+    if items:
+        rental_dict["item_name"] = ", ".join(item["name"] for item in items)
 
     if rental_dict["status"] == "RETURNED":
         conn.close()
@@ -7893,7 +7921,7 @@ def background_reminder_worker():
 
             rentals = cur.execute("""
             SELECT r.*, COALESCE(i.name, c.name, 'Đơn Thuê Nhiều Món') as item_name,
-                   u.full_name as customer_name, u.phone as customer_phone
+                   COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) as customer_name, COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) as customer_phone
             FROM rentals r
             LEFT JOIN items i ON r.item_id = i.id
             LEFT JOIN combos c ON r.combo_id = c.id
@@ -7902,6 +7930,10 @@ def background_reminder_worker():
             """).fetchall()
 
             for r in rentals:
+                r = dict(r)
+                items = rental_item_details(r)
+                if items:
+                    r["item_name"] = ", ".join(item["name"] for item in items)
                 rid = r["id"]
                 code = r["rental_code"]
                 b_code = r["branch_code"] if ("branch_code" in r.keys() and r["branch_code"]) else "CN1"
@@ -7921,8 +7953,8 @@ def background_reminder_worker():
                                 f"<b>⏰ [NHẮC CHUẨN BỊ ĐỒ] KHÁCH SẮP ĐẾN NHẬN ({status_desc})!</b>\n"
                                 f"━━━━━━━━━━━━━━━━━━\n"
                                 f"📋 <b>Mã đơn:</b> <code>{code}</code>\n"
-                                f"👤 <b>Khách hàng:</b> {r['customer_name']} (<code>{r['customer_phone']}</code>)\n"
-                                f"📦 <b>Thiết bị / Trang phục:</b> <b>{r['item_name']}</b>\n"
+                                f"👤 <b>Khách hàng:</b> {escape(r['customer_name'] or '—')} (<code>{escape(r['customer_phone'] or '—')}</code>)\n"
+                                f"📦 <b>Thiết bị / Trang phục:</b> <b>{escape(r['item_name'])}</b>\n"
                                 f"📅 <b>Khung giờ khách đặt:</b>\n"
                                 f"👉 <b>Giờ nhận:</b> <b>{r['start_time']}</b>\n"
                                 f"👉 <b>Hạn trả:</b> <b>{r['end_time']}</b>\n"
@@ -7950,7 +7982,7 @@ def background_reminder_worker():
                                     f"━━━━━━━━━━━━━━━━━━\n"
                                     f"📋 <b>Mã đơn:</b> <code>{code}</code>\n"
                                     f"👤 <b>Khách hàng:</b> {r['customer_name']} (📞 <code>{r['customer_phone']}</code>)\n"
-                                    f"📦 <b>Thiết bị / Trang phục:</b> <b>{r['item_name']}</b>\n"
+                                    f"📦 <b>Thiết bị / Trang phục:</b> <b>{escape(r['item_name'])}</b>\n"
                                     f"📅 <b>Khung giờ khách thuê:</b>\n"
                                     f"👉 <b>Từ:</b> {r['start_time']}\n"
                                     f"👉 <b>Hạn trả:</b> <b>{r['end_time']}</b>\n"
@@ -7979,7 +8011,7 @@ def background_reminder_worker():
                                     f"━━━━━━━━━━━━━━━━━━\n"
                                     f"📋 <b>Mã đơn:</b> <code>{code}</code>\n"
                                     f"👤 <b>Khách hàng:</b> {r['customer_name']} (📞 <code>{r['customer_phone']}</code>)\n"
-                                    f"📦 <b>Thiết bị / Trang phục:</b> <b>{r['item_name']}</b>\n"
+                                    f"📦 <b>Thiết bị / Trang phục:</b> <b>{escape(r['item_name'])}</b>\n"
                                     f"📅 <b>Khung giờ khách đặt:</b>\n"
                                     f"👉 <b>Từ:</b> {r['start_time']}\n"
                                     f"👉 <b>Hạn trả:</b> <b>{r['end_time']}</b> (ĐÃ TRỄ: <b>{overdue_h} GIỜ</b>)\n"
@@ -8052,6 +8084,45 @@ def _telegram_date_from_question(text: str) -> datetime.date:
     return today
 
 
+def rental_item_details(rental):
+    try:
+        items = json.loads(rental["items_json"] or "[]")
+    except (ValueError, TypeError):
+        items = []
+    return [item for item in items if isinstance(item, dict) and item.get("name")] if isinstance(items, list) else []
+
+
+def format_rental_lookup(rental):
+    def money(field):
+        return f"{int(rental.get(field) or 0):,}đ"
+
+    items = rental_item_details(rental)
+    item_lines = [
+        f"• {item['name']} — {item.get('rental_type') or '—'} — {int(item.get('price') or 0):,}đ"
+        for item in items
+    ] or [f"• {rental['item_name']} — {rental['rental_type'] or '—'}"]
+    status_names = {
+        "HOLD": "Chờ thanh toán", "PENDING": "Chờ duyệt", "APPROVED": "Đã duyệt",
+        "ACTIVE": "Đang thuê", "RETURNED": "Đã trả", "OVERDUE": "Quá hạn", "CANCELLED": "Đã hủy",
+    }
+    branch = STORE_BRANCHES.get(rental["branch_code"], STORE_BRANCHES["CN1"])
+    return "\n".join([
+        f"Bill {rental['rental_code']}",
+        f"Khách: {rental['customer_name']} · {rental['customer_phone'] or '—'}",
+        f"Chi nhánh: {branch['name']}",
+        f"Trạng thái: {status_names.get(rental['status'], rental['status'])}",
+        f"Giờ nhận: {rental['start_time']}",
+        f"Hạn trả: {rental['end_time']}",
+        "Đồ thuê:", *item_lines,
+        f"Tiền thuê: {money('total_price')} · Phí trễ: {money('late_fee')} · Phí gia hạn: {money('extension_fee')}",
+        f"Cọc: {rental['deposit_type'] or '—'} · {rental['deposit_asset_desc'] or '—'}",
+        f"Cọc yêu cầu: {money('deposit_required_amount')} · Đã nhận cọc: {money('deposit_paid')}",
+        f"Thanh toán: {rental['payment_method'] or '—'}",
+        f"Ghi chú khách: {rental['customer_notes'] or '—'}",
+        f"Ghi chú cửa hàng: {rental['admin_notes'] or '—'}",
+    ])
+
+
 def _telegram_shop_assistant_answer(question: str) -> str:
     """Tra cứu kín trong DB shop: tồn kho/lịch thuê và thông tin hóa đơn theo mã."""
     q = (question or "").strip()
@@ -8062,12 +8133,36 @@ def _telegram_shop_assistant_answer(question: str) -> str:
             "‘tìm khách Nga’, ‘tìm đơn của Nga’ hoặc ‘bill TDB-123456’."
         )
 
+    explicit_code = re.search(r"\b(?:TDB-[A-Za-z0-9_-]+|HD[0-9]+)\b", q, re.IGNORECASE)
+    short_code = re.fullmatch(
+        r"(?:/?(?:tim|thong tin|chi tiet|tra cuu)\s+)?(?:bill|hoa don|don)\s+([0-9]+)",
+        normalized,
+    )
+    lookup_code = explicit_code.group(0).upper() if explicit_code else ""
+    if lookup_code.startswith("HD"):
+        lookup_code = f"TDB-{lookup_code[2:]}"
+    if short_code:
+        lookup_code = f"TDB-{short_code[1]}"
+
     conn = get_db()
     try:
+        if lookup_code:
+            rental = conn.execute("""
+                SELECT r.*,
+                       COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name) AS customer_name,
+                       COALESCE(NULLIF(TRIM(r.customer_phone_override), ''), u.phone) AS customer_phone,
+                       COALESCE(i.name, c.name, 'Sản phẩm') AS item_name
+                FROM rentals r JOIN users u ON u.id = r.user_id
+                LEFT JOIN items i ON i.id = r.item_id
+                LEFT JOIN combos c ON c.id = r.combo_id
+                WHERE UPPER(r.rental_code) = ?
+            """, (lookup_code,)).fetchone()
+            if not rental:
+                return f"Không tìm thấy bill {lookup_code}."
+            return format_rental_lookup(dict(rental))
         asks_customer = any(word in normalized for word in ("khach", "sdt", "so dien thoai", "ten khach"))
         asks_order = any(word in normalized for word in ("don", "hoa don", "ma don", "bill"))
-        has_bill_code = bool(re.search(r"\b(?:TDB-[A-Za-z0-9_-]+|HD\d+)\b", q, re.IGNORECASE))
-        if (asks_customer or asks_order) and not has_bill_code:
+        if asks_customer or asks_order:
             generic_words = {
                 "tim", "khach", "hang", "sdt", "so", "dien", "thoai", "ten", "don", "hoa", "ma", "bill",
                 "cua", "cho", "toi", "minh", "shop", "giup", "voi", "nha", "la", "nay", "nao", "hoi"
@@ -8106,57 +8201,6 @@ def _telegram_shop_assistant_answer(question: str) -> str:
             lines.extend(f"• {row['full_name']} · {row['phone'] or 'chưa có SĐT'}" for row in customers)
             lines.extend(f"• Đơn {row['rental_code']} · {row['item_name']} · {row['status']} · {row['branch_code'] or 'CN1'} · {row['start_time']}" for row in rentals)
             return "\n".join(lines[:12])
-
-        bill_match = re.search(r"\b(?:TDB-[A-Za-z0-9_-]+|HD\d+)\b", q, re.IGNORECASE)
-        asks_bill = False
-        if bill_match or asks_bill:
-            if bill_match:
-                lookup_code = bill_match.group(0)
-                if lookup_code.upper().startswith("HD"):
-                    lookup_code = "TDB-" + lookup_code[2:]
-                rental = conn.execute("""
-                    SELECT r.rental_code, r.status, r.total_price, r.deposit_paid,
-                           r.start_time, r.end_time, r.rental_type, r.branch_code,
-                           COALESCE(NULLIF(r.customer_name_override, ''), u.full_name) AS full_name,
-                           COALESCE(NULLIF(r.customer_phone_override, ''), u.phone) AS phone,
-                           COALESCE(i.name, c.name, 'Sản phẩm') AS item_name
-                    FROM rentals r
-                    JOIN users u ON u.id = r.user_id
-                    LEFT JOIN items i ON i.id = r.item_id
-                    LEFT JOIN combos c ON c.id = r.combo_id
-                    WHERE UPPER(r.rental_code) = UPPER(?)
-                    LIMIT 1
-                """, (lookup_code,)).fetchone()
-            else:
-                rental = conn.execute("""
-                    SELECT r.rental_code, r.status, r.total_price, r.deposit_paid,
-                           r.start_time, r.end_time, r.rental_type, r.branch_code,
-                           COALESCE(NULLIF(r.customer_name_override, ''), u.full_name) AS full_name,
-                           COALESCE(NULLIF(r.customer_phone_override, ''), u.phone) AS phone,
-                           COALESCE(i.name, c.name, 'Sản phẩm') AS item_name
-                    FROM rentals r
-                    JOIN users u ON u.id = r.user_id
-                    LEFT JOIN items i ON i.id = r.item_id
-                    LEFT JOIN combos c ON c.id = r.combo_id
-                    ORDER BY r.id DESC LIMIT 1
-                """).fetchone()
-            if not rental:
-                return "Không tìm thấy bill. Gửi mã đơn, ví dụ: bill TDB-123456."
-            phone = rental["phone"] or ""
-            masked_phone = ("•" * max(0, len(phone) - 4) + phone[-4:]) if phone else "—"
-            status_names = {
-                "HOLD": "Chờ thanh toán", "PENDING": "Chờ duyệt", "APPROVED": "Đã duyệt",
-                "ACTIVE": "Đang thuê", "RETURNED": "Đã trả", "OVERDUE": "Quá hạn",
-                "CANCELLED": "Đã hủy"
-            }
-            return (
-                f"Bill {rental['rental_code']}\n"
-                f"Món: {rental['item_name']}\nKhách: {rental['full_name']} · {masked_phone}\n"
-                f"Trạng thái: {status_names.get(rental['status'], rental['status'])}\n"
-                f"Nhận: {rental['start_time']}\nTrả: {rental['end_time']}\n"
-                f"Tiền thuê: {int(rental['total_price'] or 0):,}đ · Cọc đã ghi nhận: {int(rental['deposit_paid'] or 0):,}đ\n"
-                f"Chi nhánh: {rental['branch_code'] or 'CN1'}"
-            )
 
         asks_availability = any(phrase in normalized for phrase in ("con ", "co ", "con hang", "available", "het hang"))
         asked_date = any(word in normalized for word in ("ngay mai", "hom nay", "ngay ")) or bool(re.search(r"\d{1,2}[/-]\d{1,2}", q))
@@ -8262,17 +8306,18 @@ def _telegram_reply_to_shop_question(bot_token: str, message: Dict[str, Any]) ->
     first_word = question.strip().split(maxsplit=1)
     sender_id = (message.get("from") or {}).get("id")
     # Do not expose customer/order data to ordinary group members.
-    if sender_id is not None:
-        check_req = urllib.request.Request(
-            f"https://api.telegram.org/bot{bot_token}/getChatMember",
-            data=json.dumps({"chat_id": chat["id"], "user_id": sender_id}).encode("utf-8"),
-            headers={"Content-Type": "application/json", "User-Agent": "TidubaStoreBot/1.0"},
-            method="POST",
-        )
-        with urllib.request.urlopen(check_req, timeout=8) as check_resp:
-            member = json.loads(check_resp.read().decode("utf-8")).get("result", {})
-        if member.get("status") not in {"administrator", "creator"}:
-            return
+    if sender_id is None:
+        return
+    check_req = urllib.request.Request(
+        f"https://api.telegram.org/bot{bot_token}/getChatMember",
+        data=json.dumps({"chat_id": chat["id"], "user_id": sender_id}).encode("utf-8"),
+        headers={"Content-Type": "application/json", "User-Agent": "TidubaStoreBot/1.0"},
+        method="POST",
+    )
+    with urllib.request.urlopen(check_req, timeout=8) as check_resp:
+        member = json.loads(check_resp.read().decode("utf-8")).get("result", {})
+    if member.get("status") not in {"administrator", "creator"}:
+        return
     if first_word and first_word[0].lower().split("@", 1)[0] == "/topicid":
         thread_id = message.get("message_thread_id")
         response = f"ID chủ đề này: {thread_id}" if thread_id else "Đây là chủ đề Chung; Telegram dùng ID chủ đề 1."
