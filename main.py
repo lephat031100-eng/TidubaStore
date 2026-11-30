@@ -8130,7 +8130,7 @@ def _telegram_shop_assistant_answer(question: str) -> str:
     if not normalized or normalized.split("@", 1)[0] in {"/start", "/help", "help"}:
         return (
             "Tiduba tra cứu nhanh: hỏi ‘còn váy lụa không?’, ‘lịch đồ ngày mai’, "
-            "‘tìm khách Nga’, ‘tìm đơn của Nga’ hoặc ‘bill TDB-123456’."
+            "‘tìm khách Nga’, ‘bill TDB-123456’, ‘đơn nào chưa trả’ hoặc ‘đơn nào quá hạn’."
         )
 
     explicit_code = re.search(r"\b(?:TDB-[A-Za-z0-9_-]+|HD[0-9]+)\b", q, re.IGNORECASE)
@@ -8146,6 +8146,44 @@ def _telegram_shop_assistant_answer(question: str) -> str:
 
     conn = get_db()
     try:
+        status_command = re.fullmatch(r"don nao (chua tra|qua han)\s*[?.!]*", normalized)
+        if status_command:
+            overdue_only = status_command[1] == "qua han"
+            now = vn_now().strftime("%Y-%m-%d %H:%M:%S")
+            rentals = conn.execute("""
+                WITH open_rentals AS (
+                    SELECT r.rental_code, r.end_time, r.branch_code, r.items_json,
+                           COALESCE(NULLIF(TRIM(r.customer_name_override), ''), u.full_name, '—') AS customer_name,
+                           COALESCE(i.name, c.name, 'Đồ thuê') AS item_name,
+                           (r.status = 'OVERDUE' OR datetime(r.end_time) <= datetime(?)) AS overdue
+                    FROM rentals r
+                    LEFT JOIN users u ON u.id = r.user_id
+                    LEFT JOIN items i ON i.id = r.item_id
+                    LEFT JOIN combos c ON c.id = r.combo_id
+                    WHERE r.status IN ('ACTIVE', 'OVERDUE')
+                )
+                SELECT *, COUNT(*) OVER () AS total
+                FROM open_rentals WHERE NOT ? OR overdue
+                ORDER BY overdue DESC, datetime(end_time) ASC, rental_code ASC
+                LIMIT 15
+            """, (now, overdue_only)).fetchall()
+            label = "quá hạn" if overdue_only else "chưa trả"
+            if not rentals:
+                return f"Không có đơn {label}."
+            total = rentals[0]["total"]
+            lines = [f"Đơn {label}: {total} đơn"]
+            for rental in rentals:
+                items = rental_item_details(rental)
+                names = ", ".join(item["name"] for item in items) or rental["item_name"]
+                status = "quá hạn" if rental["overdue"] else "đang thuê"
+                lines.append(
+                    f"• {rental['rental_code']} · {rental['customer_name'][:40]} · {names[:70]}"
+                    f" · {rental['branch_code'] or 'CN1'} · Hạn trả {rental['end_time'] or '—'} · {status}"
+                )
+            if total > len(rentals):
+                lines.append(f"Hiển thị {len(rentals)} đơn đầu tiên.")
+            return "\n".join(lines)
+
         if lookup_code:
             rental = conn.execute("""
                 SELECT r.*,
